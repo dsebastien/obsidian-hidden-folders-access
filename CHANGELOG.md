@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.2.2](https://github.com/dsebastien/obsidian-hidden-folders-access/compare/2.2.1...2.2.2) (2026-12-15)
+
+### Fixed
+
+- Lists keep their bullets when you export a note to PDF. The plugin's styles reset some of Obsidian's own styles. Now they apply only to the plugin itself.
+
 ## [2.2.1](https://github.com/dsebastien/obsidian-hidden-folders-access/compare/2.2.0...2.2.1) (2026-11-24)
 
 ### Performance Improvements
@@ -129,6 +135,7 @@ uses the declarative settings API introduced in Obsidian 1.13.
 ## 0.1.0 (2026-04-15)
 
 Initial release. See [docs/release-notes.md](./docs/release-notes.md) for details.
+
 
 
 
