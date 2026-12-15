@@ -280,7 +280,7 @@ export class HiddenFoldersAccessSettingsTab extends PluginSettingTab {
                                 refreshDirty()
                             })
                         textArea.inputEl.rows = 3
-                        textArea.inputEl.classList.add('w-full')
+                        textArea.inputEl.classList.add('hf-textarea')
                     })
                 }
             },
@@ -386,7 +386,7 @@ export class HiddenFoldersAccessSettingsTab extends PluginSettingTab {
                                 refreshDirty()
                             })
                         textArea.inputEl.rows = 2
-                        textArea.inputEl.classList.add('w-full')
+                        textArea.inputEl.classList.add('hf-textarea')
                     })
                 }
             },

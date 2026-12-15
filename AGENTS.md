@@ -375,7 +375,8 @@ This project uses **Tailwind CSS v4** for styling. Follow these guidelines when 
 
 - Use Tailwind utility classes whenever possible instead of writing custom CSS
 - Only use custom CSS when Obsidian CSS variables are required (e.g., `var(--text-accent)`, `var(--background-primary)`)
-- Tailwind utilities can be applied via `@apply` directive in CSS files or directly as class names in TypeScript
+- Apply Tailwind utilities with the `@apply` directive in `src/styles.src.css`, never as class names in TypeScript: the stylesheet is built with `source(none)`, so a bare utility class has no rule behind it
+- Never import `tailwindcss` whole: it ships a global reset that restyles all of Obsidian. `scripts/styles.spec.ts` guards this
 
 **When to use @apply (in src/styles.src.css):**
 
@@ -383,11 +384,9 @@ This project uses **Tailwind CSS v4** for styling. Follow these guidelines when 
 - When combining Tailwind utilities with Obsidian CSS variables
 - For pseudo-selectors (`:hover`, `::after`, etc.) that need Tailwind utilities
 
-**When to use inline classes (in TypeScript):**
+**Classes in TypeScript:**
 
-- For one-off styling or element-specific layouts
-- When building dynamic UI elements in TypeScript code
-- For simple utility combinations that don't need a custom class
+- Give the element a class with the `hf-` prefix and style it in `src/styles.src.css`
 
 **Common Tailwind utilities to use:**
 
@@ -426,12 +425,8 @@ This project uses **Tailwind CSS v4** for styling. Follow these guidelines when 
 ```
 
 ```typescript
-// In TypeScript - inline Tailwind classes for simple layout
-const container = contentEl.createDiv({ cls: 'flex flex-col gap-4 p-5' })
-const button = container.createEl('button', {
-    cls: 'px-4 py-2 rounded font-medium',
-    text: 'Click me'
-})
+// In TypeScript - a plugin-prefixed class, styled with @apply in src/styles.src.css
+const container = contentEl.createDiv({ cls: 'hf-panel' })
 ```
 
 **Example: Bad practice**

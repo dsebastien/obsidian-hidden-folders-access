@@ -4,6 +4,10 @@ This document defines the core business rules. These rules MUST be respected in 
 
 ---
 
+## Styles
+
+- **The stylesheet styles only this plugin.** Obsidian loads `styles.css` into the whole app, so it must contain no global reset and no bare utility class. `scripts/styles.spec.ts` enforces this on the built file.
+
 ## Documentation Guidelines
 
 When a new business rule is mentioned:
