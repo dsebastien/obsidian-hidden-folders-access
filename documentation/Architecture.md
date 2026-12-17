@@ -35,14 +35,17 @@ src/
 3. **Filter** — both patched methods consult the indexer's `allowedExtensions` set. For a path whose basename has a disallowed extension, the indexer runs a single `fs.stat` (desktop-only) and skips the reconcile entirely when the entry is a file. Folders, extensionless names, and dot-prefixed names (like `.claude`) always pass through — they're cheap to traverse, and the filter would otherwise hide nested content. This keeps the cascade walking every directory while only injecting files the user cares about.
 4. **Populate** — for each enabled folder call `reconcileFolderCreation(path, path)`. It triggers a cascade: `reconcileFolderCreation → listRecursive → listRecursiveChild (patched) → reconcileFileInternal → reconcileFileCreation/reconcileFolderCreation`. All descendants are injected into `adapter.files`, `vault.fileMap`, and emit the vault `create` events that drive the metadata cache and Bases.
 5. **Watch** — call `adapter.watchHiddenRecursive(path)` to register fs.watch handlers on every subdirectory. Watcher events flow through the patched `reconcileFile`, so modify/rename/delete events propagate.
-6. **Disable** — stop every watcher whose key falls under the disabled prefix, then call `reconcileDeletion` for every injected entry (bottom-up so folders empty before they are removed). When the last enabled folder is disabled, restore the original adapter methods.
+6. **Disable** — stop every watcher whose key falls under the disabled prefix, then call `reconcileDeletion` for every injected entry (bottom-up so folders empty before they are removed). When the last enabled folder is disabled, restore the original adapter methods: the exact functions found at patch time (an own property is assigned back, a prototype method is uncovered by deleting the own property), so reloads never stack wrappers.
+7. **Adopt** — when the root folder is already in `adapter.files` (left by the previous instance after a reload), `reconcileFolderCreation` would do nothing. `resyncTree` walks the disk instead and passes each child through the patched `listRecursiveChild`: new files and folders are added, changed files fire `modified`, unchanged files cause no event. Entries gone from disk, or now in an excluded folder, are removed. Symbolic links are not followed.
 
 ## Lifecycle
 
 - `onload`: load settings → register settings tab → register `rescan-hidden-folders` command → load the metadata snapshot and restore it for `settings.enabledFolders` → register the snapshot save triggers → on `workspace.onLayoutReady`, call `runBackgroundSync(settings.enabledFolders)`.
 - `loadSettings` also pushes `settings.allowedExtensions` into the indexer before any reconcile happens, so the filter is live for the initial `runBackgroundSync`.
 - `updateAllowedExtensions(list)`: persists the new list, refreshes the indexer's allowlist, then calls `runBackgroundRebuild` which spawns one disable-then-enable task per currently-enabled folder. Each task shows a single "Rebuilding index for <path>… N entries" notice that converges to the final count.
-- `onunload`: save the metadata snapshot (synchronous), then `indexer.teardown()` removes every injected entry, stops every watcher, and restores the adapter methods.
+- `onunload`: save the metadata snapshot (synchronous), then:
+    - Reload (hot reload, update): Obsidian calls `disablePlugin` without `_userDisabled`, and the id stays in `enabledPlugins`. `indexer.release()` stops the watchers, restores the adapter methods and keeps the entries in the vault. A handoff (`services/reload-handoff.ts`, stored on `app` under `Symbol.for`, so the new module copy finds it) names the kept folders. The new instance takes it in `onload`, removes the kept folders that are no longer enabled or no longer on disk, and adopts the others (see Adopt). If no instance takes the handoff within 30 s (failed reload), the unloaded instance removes the entries itself.
+    - Real disable (`_userDisabled`, or the internals are missing): `indexer.teardown()` removes every injected entry. The running removal is stored in the handoff, and a new instance waits for it before it indexes, so two instances never add and remove the same entries at once.
 
 ## Metadata snapshot (fast restarts)
 
@@ -76,7 +79,7 @@ Every enable/disable runs as a fire-and-forget background task owned by the plug
 - `updateEnabledFolders` persists the new list synchronously (awaited `saveData`) and then calls `runBackgroundSync` which diffs the desired set against `indexer.getEnabledPrefixes()` and spawns one task per delta.
 - Each task creates a persistent `Notice` (timeout 0), polls the loaded-file count every 500 ms to update the message, and hides the notice after a short grace period on completion or error.
 - `HiddenFoldersIndexer` dedupes concurrent operations per path via an `inFlight` map: calling `enablePath('.claude')` twice before the first completes returns the same in-flight promise.
-- The disable loop yields to the event loop every 250 `reconcileDeletion` calls so the main thread can keep servicing UI events on large trees.
+- The removal loop yields to the event loop after each 10 ms of work. Each `reconcileDeletion` fires the vault `delete` event and `MetadataCache.deletePath()`; in a large vault one removal takes about 140 ms (measured 2026-12-17, 1,699 entries, 44 `delete` listeners, of which about 25 ms in the listeners), so a fixed count of removals between yields froze the UI.
 
 ## Desktop-only
 

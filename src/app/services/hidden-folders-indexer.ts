@@ -1,5 +1,5 @@
 import { type App, type DataAdapter, normalizePath, TAbstractFile } from 'obsidian'
-import { stat } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
 import { extensionNotAllowed } from '../../utils/extensions'
 import { isInExcludedFolder } from '../../utils/excluded-folders'
 import { log } from '../../utils/log'
@@ -24,7 +24,7 @@ type ListRecursiveChildFn = (parent: string, name: string) => Promise<void>
  * We cast to this shape explicitly rather than polluting the global typings.
  */
 interface InternalAdapter extends DataAdapter {
-    files: Record<string, { type: 'file' | 'folder'; realpath: string }>
+    files?: Record<string, { type: 'file' | 'folder'; realpath: string }>
     watchers?: Record<string, unknown>
     getFullRealPath(path: string): string
     listRecursive(path: string): Promise<void>
@@ -34,12 +34,17 @@ interface InternalAdapter extends DataAdapter {
     reconcileFolderCreation(fullPath: string, path: string): Promise<void>
     reconcileDeletion(fullPath: string, path: string, force?: boolean): Promise<void>
     watchHiddenRecursive(path: string): Promise<void>
+    stopWatchPath?(path: string): void
     trigger(event: string, ...args: unknown[]): void
 }
 
 interface PatchMemo {
+    /** The method as found, unbound, so that the restore puts back the same function. */
     originalListRecursiveChild: ListRecursiveChildFn
     originalReconcileFile: ReconcileFn
+    /** False when the method came from the prototype: the restore then deletes the own property. */
+    ownListRecursiveChild: boolean
+    ownReconcileFile: boolean
 }
 
 const hasFsENOENT = (err: unknown): boolean =>
@@ -47,6 +52,13 @@ const hasFsENOENT = (err: unknown): boolean =>
 
 const yieldToEventLoop = (): Promise<void> =>
     new Promise((resolve) => window.setTimeout(resolve, 0))
+
+/**
+ * Longest stretch of main-thread work, in ms, between two yields while
+ * entries are removed. Each removal fires the vault `delete` event, and in a
+ * vault with many plugins one removal can take longer than a frame.
+ */
+const REMOVAL_TIME_SLICE_MS = 10
 
 /**
  * Makes a set of hidden root-level folders visible to Obsidian's vault cache,
@@ -84,6 +96,8 @@ export class HiddenFoldersIndexer {
     private savedEntries = new Map<string, FileCacheEntry>()
     /** Entries put back by `restoreMetadata` that no file has claimed yet. */
     private readonly restoredByPrefix = new Map<string, Map<string, FileCacheEntry>>()
+    /** Set by `release()`: running removals stop, the next instance owns the entries. */
+    private released = false
 
     constructor(private readonly app: App) {}
 
@@ -300,11 +314,21 @@ export class HiddenFoldersIndexer {
         // Before the cascade: each injected file then finds its entry.
         this.restoreMetadata([path])
 
+        // A previous instance of the plugin (before a reload) can have left
+        // the entries in the vault. `reconcileFolderCreation` does nothing for
+        // a folder that is already known, so walk the tree instead: only new,
+        // changed and deleted files cause events.
+        const adopt = this.isKnownToAdapter(path)
+
         // Obsidian's reconcile* methods take the logical vault path in both
         // arguments. The second arg is the insensitive/normalized variant —
         // on sensitive filesystems it's identical to the first.
         try {
-            await adapter.reconcileFolderCreation(path, path)
+            if (adopt) {
+                await this.resyncTree(path)
+            } else {
+                await adapter.reconcileFolderCreation(path, path)
+            }
         } catch (err) {
             log(`Failed to reconcile folder "${path}"`, 'error', err)
             this.enabledPrefixes.delete(path)
@@ -322,7 +346,54 @@ export class HiddenFoldersIndexer {
             log(`Failed to start file watcher for "${path}"`, 'warn', err)
         }
 
-        log(`Enabled hidden folder indexing for "${path}"`, 'debug')
+        log(`${adopt ? 'Adopted' : 'Enabled'} hidden folder indexing for "${path}"`, 'debug')
+    }
+
+    /**
+     * Bring the entries below `root`, which are already in the vault, in line
+     * with the disk. Each child goes through the patched `listRecursiveChild`:
+     * Obsidian adds a new file or folder, fires `modified` for a file whose
+     * mtime or size changed, and does nothing for an unchanged one. Entries
+     * whose path is gone from disk, or is now in an excluded folder, are
+     * removed. Symbolic links are not followed.
+     */
+    private async resyncTree(root: string): Promise<void> {
+        const adapter = this.internalAdapter()
+        const onDisk = new Set<string>([root])
+
+        const walk = async (dir: string): Promise<void> => {
+            let children: { name: string; isDirectory(): boolean }[]
+            try {
+                children = await readdir(adapter.getFullRealPath(dir), { withFileTypes: true })
+            } catch (err) {
+                if (hasFsENOENT(err)) return
+                throw err
+            }
+            await Promise.all(
+                children.map(async (child) => {
+                    const path = this.normalize(`${dir}/${child.name}`)
+                    if (isInExcludedFolder(path, this.excludedFolders)) return
+                    onDisk.add(path)
+                    await adapter.listRecursiveChild(dir, child.name)
+                    if (child.isDirectory()) await walk(path)
+                })
+            )
+        }
+        await walk(root)
+
+        const stale = this.app.vault
+            .getAllLoadedFiles()
+            .filter((f: TAbstractFile) => this.isUnderPrefix(f.path, root) && !onDisk.has(f.path))
+            .map((f) => f.path)
+        if (stale.length > 0) {
+            log(`Removing ${stale.length} entries of "${root}" gone from disk`, 'debug')
+            await this.removeEntries(stale, () => false)
+        }
+    }
+
+    private isKnownToAdapter(path: string): boolean {
+        const files = this.internalAdapter().files
+        return files !== undefined && Object.hasOwn(files, path)
     }
 
     async disablePath(rawPath: string): Promise<void> {
@@ -342,45 +413,14 @@ export class HiddenFoldersIndexer {
     }
 
     private async runDisable(path: string): Promise<void> {
-        const adapter = this.internalAdapter()
+        this.stopWatchers(path)
 
-        // Stop any watchers we registered under this prefix.
-        const watchers = adapter.watchers ?? {}
-        for (const key of Object.keys(watchers)) {
-            if (this.isUnderPrefix(key, path)) {
-                try {
-                    const maybeFn = (adapter as unknown as { stopWatchPath?: (p: string) => void })
-                        .stopWatchPath
-                    maybeFn?.call(adapter, key)
-                } catch (err) {
-                    log(`Failed to stop watcher for "${key}"`, 'warn', err)
-                }
-            }
-        }
-        this.watchedPrefixes.delete(path)
-
-        // Remove entries from the vault cache (bottom-up so parents are emptied
-        // before being deleted). Yield to the event loop every chunk so the UI
-        // stays responsive for large trees.
         const toRemove = this.app.vault
             .getAllLoadedFiles()
             .filter((f: TAbstractFile) => this.isUnderPrefix(f.path, path))
-            .sort((a, b) => b.path.length - a.path.length)
-
-        const chunkSize = 250
-        for (let i = 0; i < toRemove.length; i++) {
-            const file = toRemove[i]
-            if (!file) continue
-            try {
-                adapter.trigger('raw', file.path)
-                await adapter.reconcileDeletion(file.path, file.path, true)
-            } catch (err) {
-                log(`Failed to remove "${file.path}" from vault`, 'warn', err)
-            }
-            if ((i + 1) % chunkSize === 0) {
-                await yieldToEventLoop()
-            }
-        }
+            .map((f) => f.path)
+        // After release(), the next instance of the plugin owns the entries.
+        await this.removeEntries(toRemove, () => this.released)
 
         this.enabledPrefixes.delete(path)
 
@@ -392,6 +432,53 @@ export class HiddenFoldersIndexer {
     }
 
     /**
+     * Remove `paths` from the vault, bottom-up so that folders are empty
+     * before they are removed. Yields to the event loop after each
+     * `REMOVAL_TIME_SLICE_MS` of work, so the UI stays responsive even when
+     * the `delete` listeners of other plugins are slow. Stops early when
+     * `shouldStop` returns true.
+     */
+    private async removeEntries(
+        paths: readonly string[],
+        shouldStop: () => boolean
+    ): Promise<void> {
+        const adapter = this.internalAdapter()
+        const ordered = [...paths].sort((a, b) => b.length - a.length)
+        let sliceStart = performance.now()
+        for (const path of ordered) {
+            if (shouldStop()) return
+            try {
+                adapter.trigger('raw', path)
+                await adapter.reconcileDeletion(path, path, true)
+            } catch (err) {
+                log(`Failed to remove "${path}" from vault`, 'warn', err)
+            }
+            if (performance.now() - sliceStart >= REMOVAL_TIME_SLICE_MS) {
+                await yieldToEventLoop()
+                sliceStart = performance.now()
+            }
+        }
+    }
+
+    /**
+     * Stop the watchers registered under `prefix`.
+     */
+    private stopWatchers(prefix: string): void {
+        const adapter = this.internalAdapter()
+        const watchers = adapter.watchers ?? {}
+        for (const key of Object.keys(watchers)) {
+            if (this.isUnderPrefix(key, prefix)) {
+                try {
+                    adapter.stopWatchPath?.(key)
+                } catch (err) {
+                    log(`Failed to stop watcher for "${key}"`, 'warn', err)
+                }
+            }
+        }
+        this.watchedPrefixes.delete(prefix)
+    }
+
+    /**
      * Remove all patches and all injected entries. Safe to call on unload.
      */
     async teardown(): Promise<void> {
@@ -399,6 +486,43 @@ export class HiddenFoldersIndexer {
             await this.disablePath(path)
         }
         this.restorePatches()
+    }
+
+    /**
+     * Unload without removing the injected entries: for a reload of the
+     * plugin, where the next instance adopts them (see `resyncTree`). Stops
+     * the watchers, restores the adapter methods and stops any running
+     * removal. Synchronous, so it completes inside `onunload`.
+     *
+     * Returns the folders whose entries stay in the vault.
+     */
+    release(): string[] {
+        this.released = true
+        const kept = Array.from(this.enabledPrefixes)
+        for (const path of kept) this.stopWatchers(path)
+        this.enabledPrefixes.clear()
+        this.restoredByPrefix.clear()
+        this.restorePatches()
+        return kept
+    }
+
+    /**
+     * Remove the entries below `rawPrefixes` that a released instance left in
+     * the vault, when no next instance adopts them (the folder is no longer
+     * enabled, or no instance loaded).
+     */
+    async removeLeftovers(rawPrefixes: readonly string[]): Promise<void> {
+        for (const raw of rawPrefixes) {
+            const prefix = this.normalize(raw)
+            if (prefix.length === 0 || this.enabledPrefixes.has(prefix)) continue
+            const leftovers = this.app.vault
+                .getAllLoadedFiles()
+                .filter((f: TAbstractFile) => this.isUnderPrefix(f.path, prefix))
+                .map((f) => f.path)
+            if (leftovers.length === 0) continue
+            log(`Removing ${leftovers.length} leftover entries of "${prefix}"`, 'debug')
+            await this.removeEntries(leftovers, () => this.enabledPrefixes.has(prefix))
+        }
     }
 
     /**
@@ -428,8 +552,10 @@ export class HiddenFoldersIndexer {
         if (this.patches !== null) return
 
         const adapter = this.internalAdapter()
-        const originalListRecursiveChild = adapter.listRecursiveChild.bind(adapter)
-        const originalReconcileFile = adapter.reconcileFile.bind(adapter)
+        const originalListRecursiveChild = adapter.listRecursiveChild
+        const originalReconcileFile = adapter.reconcileFile
+        const ownListRecursiveChild = Object.hasOwn(adapter, 'listRecursiveChild')
+        const ownReconcileFile = Object.hasOwn(adapter, 'reconcileFile')
         const isEnabled = (path: string | undefined): boolean =>
             typeof path === 'string' && this.isAnyEnabled(path)
 
@@ -437,7 +563,7 @@ export class HiddenFoldersIndexer {
             const combined = parent === '' ? name : `${parent}/${name}`
             const normalized = this.normalize(combined)
             if (!isEnabled(normalized)) {
-                return originalListRecursiveChild(parent, name)
+                return originalListRecursiveChild.call(adapter, parent, name)
             }
             // An excluded folder is never reconciled, so its subtree is never listed.
             if (isInExcludedFolder(normalized, this.excludedFolders)) {
@@ -460,7 +586,7 @@ export class HiddenFoldersIndexer {
 
         adapter.reconcileFile = async (e: string, t: string, silent?: boolean): Promise<void> => {
             if (!isEnabled(t)) {
-                return originalReconcileFile(e, t, silent)
+                return originalReconcileFile.call(adapter, e, t, silent)
             }
             // Watcher events from inside an excluded folder (a package install) are dropped.
             if (isInExcludedFolder(t, this.excludedFolders)) {
@@ -482,14 +608,29 @@ export class HiddenFoldersIndexer {
             }
         }
 
-        this.patches = { originalListRecursiveChild, originalReconcileFile }
+        this.patches = {
+            originalListRecursiveChild,
+            originalReconcileFile,
+            ownListRecursiveChild,
+            ownReconcileFile
+        }
     }
 
     private restorePatches(): void {
         if (this.patches === null) return
         const adapter = this.internalAdapter()
-        adapter.listRecursiveChild = this.patches.originalListRecursiveChild
-        adapter.reconcileFile = this.patches.originalReconcileFile
+        const memo = this.patches
+        // Put back exactly what was there, so that reloads do not stack wrappers.
+        if (memo.ownListRecursiveChild) {
+            adapter.listRecursiveChild = memo.originalListRecursiveChild
+        } else {
+            delete (adapter as Partial<InternalAdapter>).listRecursiveChild
+        }
+        if (memo.ownReconcileFile) {
+            adapter.reconcileFile = memo.originalReconcileFile
+        } else {
+            delete (adapter as Partial<InternalAdapter>).reconcileFile
+        }
         this.patches = null
     }
 

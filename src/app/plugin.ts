@@ -10,6 +10,13 @@ import {
 import type { PluginSettings } from './types/plugin-settings.intf'
 import { HiddenFoldersAccessSettingsTab } from './settings/settings-tab'
 import { HiddenFoldersIndexer } from './services/hidden-folders-indexer'
+import {
+    clearHandoff,
+    isHandoffPending,
+    putHandoff,
+    type ReloadHandoff,
+    takeHandoff
+} from './services/reload-handoff'
 import { log } from '../utils/log'
 
 const INDEX_PROGRESS_INTERVAL_MS = 500
@@ -18,6 +25,11 @@ const ERROR_NOTICE_MS = 8000
 /** Per-vault localStorage key of the metadata-cache snapshot. */
 export const METADATA_SNAPSHOT_KEY = 'hidden-folders-access:metadata-snapshot'
 const SNAPSHOT_SAVE_DELAY_MS = 5000
+/**
+ * After a reload, the time the next instance has to take over the entries
+ * left in the vault. Past it, the unloaded instance removes them itself.
+ */
+const RELOAD_ADOPTION_GRACE_MS = 30_000
 
 export class HiddenFoldersAccessPlugin extends Plugin {
     override settings: PluginSettings = produce(createDefaultSettings(), () => {})
@@ -38,6 +50,9 @@ export class HiddenFoldersAccessPlugin extends Plugin {
         this.indexer.restoreMetadata(this.settings.enabledFolders)
         this.registerSnapshotTriggers()
 
+        // State left by the previous instance (reload, or quick off and on).
+        const handoff = takeHandoff(this.app)
+
         this.addCommand({
             id: 'rescan-hidden-folders',
             name: 'Rescan hidden folders',
@@ -49,8 +64,33 @@ export class HiddenFoldersAccessPlugin extends Plugin {
         // Wait until the vault layout is ready so that reconcile* calls
         // don't race with Obsidian's own startup scan.
         this.app.workspace.onLayoutReady(() => {
-            this.runBackgroundSync(this.settings.enabledFolders)
+            void this.initialSync(handoff)
         })
+    }
+
+    /**
+     * First sync after load. Waits for a removal that the previous instance
+     * still runs, and removes the entries it left for folders that are no
+     * longer enabled. The enabled ones are adopted by the sync.
+     */
+    private async initialSync(handoff: ReloadHandoff | null): Promise<void> {
+        if (handoff?.pending) {
+            log('Waiting for the previous instance to finish its cleanup', 'debug')
+            await handoff.pending.catch(() => {})
+        }
+        const enabled = new Set(this.settings.enabledFolders)
+        const unwanted: string[] = []
+        for (const path of handoff?.kept ?? []) {
+            // A folder deleted from disk in between is skipped by the sync,
+            // so it would never adopt or remove these entries.
+            if (!enabled.has(path) || !(await this.indexer.pathExistsOnDisk(path))) {
+                unwanted.push(path)
+            }
+        }
+        if (unwanted.length > 0) {
+            await this.indexer.removeLeftovers(unwanted)
+        }
+        this.runBackgroundSync(this.settings.enabledFolders)
     }
 
     override onunload(): void {
@@ -58,7 +98,50 @@ export class HiddenFoldersAccessPlugin extends Plugin {
         // Synchronous save BEFORE teardown: teardown removes the entries.
         this.requestSnapshotSave.cancel()
         this.saveMetadataSnapshot()
-        void this.indexer.teardown()
+
+        if (this.isReloading()) {
+            this.releaseForReload()
+            return
+        }
+        const handoff: ReloadHandoff = { kept: [], pending: null }
+        handoff.pending = this.indexer.teardown().finally(() => clearHandoff(this.app, handoff))
+        putHandoff(this.app, handoff)
+    }
+
+    /**
+     * True when this unload is a reload: a hot reload or an update. Obsidian
+     * sets `_userDisabled` when the user turns the plugin off, and removes
+     * it from `enabledPlugins` first. Both checks read internals; when they
+     * are missing, the unload counts as a real disable.
+     */
+    private isReloading(): boolean {
+        const userDisabled: unknown = Reflect.get(this, '_userDisabled')
+        if (userDisabled === true) return false
+        const plugins: unknown = Reflect.get(this.app, 'plugins')
+        if (typeof plugins !== 'object' || plugins === null) return false
+        const enabled: unknown = Reflect.get(plugins, 'enabledPlugins')
+        return enabled instanceof Set && enabled.has(this.manifest.id)
+    }
+
+    /**
+     * Leave the injected entries in the vault for the next instance, which
+     * adopts them without removing and adding back every file. If no instance
+     * takes them over in time (the reload failed), remove them.
+     */
+    private releaseForReload(): void {
+        const kept = this.indexer.release()
+        if (kept.length === 0) return
+        log(`Keeping ${kept.length} indexed folders for the next instance`, 'debug')
+        const handoff: ReloadHandoff = { kept, pending: null }
+        putHandoff(this.app, handoff)
+        const indexer = this.indexer
+        const app = this.app
+        // Not registerInterval: the plugin is already unloaded.
+        window.setTimeout(() => {
+            if (!isHandoffPending(app, handoff)) return
+            const cleanup = indexer.removeLeftovers(kept).finally(() => clearHandoff(app, handoff))
+            putHandoff(app, { kept: [], pending: cleanup })
+        }, RELOAD_ADOPTION_GRACE_MS)
     }
 
     /**

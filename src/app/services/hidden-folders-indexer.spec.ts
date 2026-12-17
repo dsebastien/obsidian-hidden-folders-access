@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import type { App } from 'obsidian'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { HiddenFoldersIndexer } from './hidden-folders-indexer'
 
 interface FakeAdapter {
@@ -296,5 +299,180 @@ describe('HiddenFoldersIndexer metadata snapshot', () => {
         await idx.enablePath('.claude')
         expect(idx.isIndexedPath('.claude/a.md')).toBe(true)
         expect(idx.isIndexedPath('.claudette/a.md')).toBe(false)
+    })
+})
+
+describe('HiddenFoldersIndexer reload', () => {
+    /** The fakes cover only the members that the indexer reads. */
+    const asApp = (fake: object): App => fake as App
+
+    /**
+     * Fake app on a real temporary folder. The adapter keeps `files` like
+     * Obsidian: a folder already known is not listed again, and every add and
+     * remove is recorded as an event.
+     */
+    const setup = (vaultFiles: string[]) => {
+        const root = mkdtempSync(join(tmpdir(), 'hfa-reload-'))
+        for (const p of vaultFiles) {
+            mkdirSync(join(root, dirname(p)), { recursive: true })
+            writeFileSync(join(root, p), 'x')
+        }
+        const events: string[] = []
+        const files: Record<string, { type: 'file' | 'folder'; realpath: string }> = {}
+        const adapter = {
+            files,
+            watchers: {} as Record<string, unknown>,
+            list: () => Promise.resolve({ files: [], folders: ['/.claude'] }),
+            getFullRealPath: (p: string) => join(root, p),
+            trigger: () => {},
+            stopWatchPath: (p: string) => {
+                delete adapter.watchers[p]
+            },
+            watchHiddenRecursive: (p: string) => {
+                adapter.watchers[p] = {}
+                return Promise.resolve()
+            },
+            listRecursiveChild: (parent: string, name: string) =>
+                adapter.reconcileFileInternal(`${parent}/${name}`, `${parent}/${name}`),
+            reconcileFile: () => Promise.resolve(),
+            reconcileFileInternal: async (_full: string, p: string) => {
+                const s = statSync(join(root, p))
+                if (s.isDirectory()) return adapter.reconcileFolderCreation(p, p)
+                if (Object.hasOwn(files, p)) return
+                files[p] = { type: 'file', realpath: p }
+                events.push(`create ${p}`)
+            },
+            reconcileFolderCreation: async (_full: string, p: string) => {
+                if (Object.hasOwn(files, p)) return
+                files[p] = { type: 'folder', realpath: p }
+                events.push(`create ${p}`)
+                for (const name of readdirSync(join(root, p))) {
+                    await adapter.listRecursiveChild(p, name)
+                }
+            },
+            reconcileDeletion: (_full: string, p: string) => {
+                delete files[p]
+                events.push(`delete ${p}`)
+                return Promise.resolve()
+            }
+        }
+        const app = {
+            vault: {
+                adapter,
+                configDir: DEFAULT_CONFIG_DIR,
+                getAllLoadedFiles: () => Object.keys(files).map((path) => ({ path })),
+                getAbstractFileByPath: (p: string) => (Object.hasOwn(files, p) ? { path: p } : null)
+            }
+        }
+        const cleanup = () => rmSync(root, { recursive: true, force: true })
+        return { app: asApp(app), adapter, files, events, root, cleanup }
+    }
+
+    test('release keeps the entries, stops the watchers and restores the adapter', async () => {
+        const env = setup(['.claude/a.md', '.claude/sub/b.md'])
+        try {
+            const originalList = env.adapter.listRecursiveChild
+            const idx = new HiddenFoldersIndexer(env.app)
+            await idx.enablePath('.claude')
+            expect(env.adapter.listRecursiveChild).not.toBe(originalList)
+
+            expect(idx.release()).toEqual(['.claude'])
+
+            expect(Object.keys(env.files).sort()).toEqual([
+                '.claude',
+                '.claude/a.md',
+                '.claude/sub',
+                '.claude/sub/b.md'
+            ])
+            expect(env.adapter.watchers).toEqual({})
+            expect(env.adapter.listRecursiveChild).toBe(originalList)
+            expect(idx.getEnabledPrefixes()).toEqual([])
+        } finally {
+            env.cleanup()
+        }
+    })
+
+    test('a new instance adopts the kept entries without removing and adding them', async () => {
+        const env = setup(['.claude/a.md', '.claude/sub/b.md', '.claude/gone.md'])
+        try {
+            const old = new HiddenFoldersIndexer(env.app)
+            await old.enablePath('.claude')
+            old.release()
+
+            // Changes while no instance watches the folder.
+            rmSync(join(env.root, '.claude/gone.md'))
+            mkdirSync(join(env.root, '.claude/sub/new'), { recursive: true })
+            writeFileSync(join(env.root, '.claude/sub/new/c.md'), 'x')
+            writeFileSync(join(env.root, '.claude/sub/d.md'), 'x')
+            env.events.length = 0
+
+            const next = new HiddenFoldersIndexer(env.app)
+            await next.enablePath('.claude')
+
+            expect(env.events.sort()).toEqual([
+                'create .claude/sub/d.md',
+                'create .claude/sub/new',
+                'create .claude/sub/new/c.md',
+                'delete .claude/gone.md'
+            ])
+            expect(next.getEnabledPrefixes()).toEqual(['.claude'])
+            expect(Object.keys(env.adapter.watchers)).toEqual(['.claude'])
+        } finally {
+            env.cleanup()
+        }
+    })
+
+    test('adoption removes entries that are now in an excluded folder', async () => {
+        const env = setup(['.claude/a.md', '.claude/node_modules/x.js'])
+        try {
+            const old = new HiddenFoldersIndexer(env.app)
+            await old.enablePath('.claude')
+            old.release()
+            env.events.length = 0
+
+            const next = new HiddenFoldersIndexer(env.app)
+            next.setExcludedFolders(['node_modules'])
+            await next.enablePath('.claude')
+
+            expect(env.events.sort()).toEqual([
+                'delete .claude/node_modules',
+                'delete .claude/node_modules/x.js'
+            ])
+        } finally {
+            env.cleanup()
+        }
+    })
+
+    test('removeLeftovers removes the kept entries bottom-up', async () => {
+        const env = setup(['.claude/sub/b.md'])
+        try {
+            const old = new HiddenFoldersIndexer(env.app)
+            await old.enablePath('.claude')
+            const kept = old.release()
+            env.events.length = 0
+
+            await new HiddenFoldersIndexer(env.app).removeLeftovers(kept)
+
+            expect(env.events).toEqual([
+                'delete .claude/sub/b.md',
+                'delete .claude/sub',
+                'delete .claude'
+            ])
+            expect(env.files).toEqual({})
+        } finally {
+            env.cleanup()
+        }
+    })
+
+    test('teardown removes every entry', async () => {
+        const env = setup(['.claude/a.md'])
+        try {
+            const idx = new HiddenFoldersIndexer(env.app)
+            await idx.enablePath('.claude')
+            await idx.teardown()
+            expect(env.files).toEqual({})
+        } finally {
+            env.cleanup()
+        }
     })
 })
